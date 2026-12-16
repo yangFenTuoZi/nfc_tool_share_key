@@ -17,7 +17,7 @@
         tools:targetApi="34">
 
         <activity
-            android:name=".MainActivity"
+            android:name=".feature.scan.MainActivity"
             android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>
@@ -25,16 +25,6 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-
-        <activity
-            android:name=".RecordsActivity"
-            android:exported="false"
-            android:label="扫描记录" />
-
-        <activity
-            android:name=".RecordDetailActivity"
-            android:exported="false"
-            android:label="密钥详情" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

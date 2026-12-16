@@ -1,24 +1,34 @@
-package com.nfctool
+package com.nfctool.feature.scan
 
+import android.app.Application
 import android.content.Context
-import android.content.Intent
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.TagLostException
 import android.nfc.tech.MifareClassic
-import android.os.Bundle
-import android.os.Handler
 import android.os.Looper
 import android.os.Vibrator
 import android.util.Log
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
-import com.nfctool.databinding.ActivityMainBinding
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.nfctool.data.model.SectorKey
+import com.nfctool.data.storage.CardRecordManager
+import com.nfctool.feature.effect.AppEffect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -27,14 +37,31 @@ import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
+class ScanViewModel(application: Application) : AndroidViewModel(application), NfcAdapter.ReaderCallback {
 
-    private lateinit var binding: ActivityMainBinding
-    private var nfcAdapter: NfcAdapter? = null
+    var keyCountText by mutableStateOf("密钥库: 统计中...")
+        private set
+    var scanProgress by mutableIntStateOf(0)
+        private set
+    var scanProgressText by mutableStateOf("准备就绪")
+        private set
+    var scanButtonText by mutableStateOf("开始扫描")
+        private set
+    var scanButtonEnabled by mutableStateOf(true)
+        private set
+    var keyDisplayText by mutableStateOf("")
+        private set
+    var logText by mutableStateOf("")
+        private set
+    private val applicationContext = application.applicationContext
+    private var nfcEnabled = false
     private val isScanning = AtomicBoolean(false)
     private val isLoading = AtomicBoolean(false)
     private val isWaitingForCard = AtomicBoolean(false)
     private val cardLostDetected = AtomicBoolean(false)
+    private val cardLossHandled = AtomicBoolean(false)
+    private var scanJob: Job? = null
+    private var cardMonitorJob: Job? = null
 
     // 当前扫描的卡片UID和最后一次检测到的Tag（用于卡片重连）
     private var currentCardUid: String? = null
@@ -45,6 +72,8 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     // 震动和声音
     private var vibrator: Vibrator? = null
     private var toneGenerator: ToneGenerator? = null
+    private val _effects = Channel<AppEffect>(Channel.BUFFERED)
+    val effects: Flow<AppEffect> = _effects.receiveAsFlow()
 
     // 密钥总数（用于显示）
     private var totalKeyCount = 0
@@ -72,32 +101,12 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private val testedChunkIndex = AtomicInteger(0)
 
     // 卡片丢失检测
-    private val cardCheckHandler = Handler(Looper.getMainLooper())
+    @Volatile
     private var lastCardCheckTime = 0L
     private val CARD_TIMEOUT = 3000L // 3秒无响应认为卡片丢失
 
-    private val cardCheckRunnable = object : Runnable {
-        override fun run() {
-            if (isScanning.get() && !cardLostDetected.get()) {
-                val elapsed = System.currentTimeMillis() - lastCardCheckTime
-                if (elapsed > CARD_TIMEOUT && lastCardCheckTime > 0) {
-                    // 卡片丢失
-                    onCardLost()
-                } else {
-                    cardCheckHandler.postDelayed(this, 500)
-                }
-            }
-        }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        binding = ActivityMainBinding.inflate(layoutInflater)
-        setContentView(binding.root)
-
-        initNfc()
+    init {
         initSoundAndVibrate()
-        setupViews()
         countKeys()
     }
 
@@ -106,13 +115,31 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         Log.d("NfcTool", "onTagDiscovered called!")
         lastCardCheckTime = System.currentTimeMillis()
 
-        runOnUiThread {
+        runOnMainThread {
             processTag(tag)
         }
     }
 
+    val isScanningNow: Boolean get() = isScanning.get()
+
+    fun updateNfcEnabled(enabled: Boolean) {
+        nfcEnabled = enabled
+    }
+
+    private fun showMessage(text: String) {
+        _effects.trySend(AppEffect.Message(text))
+    }
+
+    private fun runOnMainThread(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            viewModelScope.launch(Dispatchers.Main) { action() }
+        }
+    }
+
     private fun initSoundAndVibrate() {
-        vibrator = getSystemService(VIBRATOR_SERVICE) as? Vibrator
+        vibrator = applicationContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
     }
 
@@ -134,77 +161,34 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ABBR_ALERT, 300)
     }
 
-    private fun initNfc() {
-        nfcAdapter = NfcAdapter.getDefaultAdapter(this)
-        if (nfcAdapter == null) {
-            Toast.makeText(this, "设备不支持NFC", Toast.LENGTH_LONG).show()
-            finish()
-            return
-        }
-
-        if (!nfcAdapter!!.isEnabled) {
-            Toast.makeText(this, "请先开启NFC功能", Toast.LENGTH_LONG).show()
+    fun onScanButtonClick() {
+        if (isScanning.get()) {
+            stopScan()
+        } else if (!isKeysLoaded) {
+            showMessage("密钥库加载中，请稍候...")
+        } else if (!nfcEnabled) {
+            showMessage("请先开启NFC功能")
+        } else if (isWaitingForCard.get()) {
+            isWaitingForCard.set(false)
+            scanButtonText = "开始扫描"
+            appendLog("已取消等待")
+        } else {
+            isWaitingForCard.set(true)
+            scanButtonText = "等待刷卡..."
+            appendLog("请将M1卡靠近手机背面...")
         }
     }
 
-    private fun setupViews() {
-        binding.btnStartScan.setOnClickListener {
-            if (isScanning.get()) {
-                stopScan()
-            } else if (!isKeysLoaded) {
-                Toast.makeText(this, "密钥库加载中，请稍候...", Toast.LENGTH_SHORT).show()
-            } else if (!nfcAdapter!!.isEnabled) {
-                Toast.makeText(this, "请先开启NFC功能", Toast.LENGTH_LONG).show()
-            } else if (isWaitingForCard.get()) {
-                isWaitingForCard.set(false)
-                binding.btnStartScan.text = "开始扫描"
-                appendLog("已取消等待")
-            } else {
-                isWaitingForCard.set(true)
-                binding.btnStartScan.text = "等待刷卡..."
-                appendLog("请将M1卡靠近手机背面...")
-            }
-        }
-
-        binding.btnRecords.setOnClickListener {
-            startActivity(android.content.Intent(this, RecordsActivity::class.java))
-        }
-
-        binding.btnClearLog.setOnClickListener {
-            binding.tvLog.text = ""
-            foundKeys.clear()
-            updateKeyDisplay()
-            // 清除当前卡片的保存记录
-            currentCardUid?.let { uid ->
-                clearSavedProgress(uid)
-            }
-        }
-
-        binding.tvKeyCount.text = "密钥库: 统计中..."
-    }
-
-    private fun enableReaderMode() {
-        // 仅启用 NFC_A，Mifare Classic 基于 ISO14443-3A
-        // 减少不必要的轮询可显著提高连接稳定性
-        val flags = NfcAdapter.FLAG_READER_NFC_A or
-                    NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK or
-                    NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
-
-        val extras = Bundle()
-        extras.putLong(NfcAdapter.EXTRA_READER_PRESENCE_CHECK_DELAY, 2000L)
-
-        nfcAdapter?.enableReaderMode(this, this, flags, extras)
-        Log.d("NfcTool", "ReaderMode enabled (NFC_A only)")
-    }
-
-    private fun disableReaderMode() {
-        nfcAdapter?.disableReaderMode(this)
-        Log.d("NfcTool", "ReaderMode disabled")
+    fun clearLog() {
+        logText = ""
+        foundKeys.clear()
+        updateKeyDisplay()
+        currentCardUid?.let(::clearSavedProgress)
     }
 
     // ============ 扫描记录存储 ============
 
-    private fun getPrefs() = getSharedPreferences("nfc_scan_records", Context.MODE_PRIVATE)
+    private fun getPrefs() = applicationContext.getSharedPreferences("nfc_scan_records", Context.MODE_PRIVATE)
 
     private fun saveProgress(uid: String, sectorKeys: Map<Int, SectorKey>, chunkIdx: Int) {
         val json = JSONObject().apply {
@@ -260,7 +244,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private fun countKeys() {
         if (isLoading.getAndSet(true)) return
 
-        lifecycleScope.launch {
+        viewModelScope.launch {
             try {
                 withContext(Dispatchers.Main) {
                     appendLog("正在统计密钥库...")
@@ -269,7 +253,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                 val count = withContext(Dispatchers.IO) {
                     var keyCount = priorityKeys.size
                     try {
-                        val inputStream = assets.open("keys.txt")
+                        val inputStream = applicationContext.assets.open("keys.txt")
                         val reader = BufferedReader(InputStreamReader(inputStream))
                         var line: String?
                         while (reader.readLine().also { line = it } != null) {
@@ -289,14 +273,14 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                 isKeysLoaded = true
 
                 withContext(Dispatchers.Main) {
-                    binding.tvKeyCount.text = "密钥库: $totalKeyCount 个密钥"
+                    keyCountText = "密钥库: $totalKeyCount 个密钥"
                     appendLog("密钥库统计完成: $totalKeyCount 个密钥，分块大小: $CHUNK_SIZE")
                 }
 
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     appendLog("密钥库统计失败: ${e.message}")
-                    binding.tvKeyCount.text = "密钥库: 加载失败"
+                    keyCountText = "密钥库: 加载失败"
                 }
             } finally {
                 isLoading.set(false)
@@ -329,7 +313,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         val fileEndIndex = totalEndIndex - prioritySize
 
         try {
-            val inputStream = assets.open("keys.txt")
+            val inputStream = applicationContext.assets.open("keys.txt")
             val reader = BufferedReader(InputStreamReader(inputStream))
             var line: String?
             var fileKeyIndex = 0  // 文件中密钥的索引
@@ -359,25 +343,11 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         return (totalKeyCount + CHUNK_SIZE - 1) / CHUNK_SIZE
     }
 
-    // ============ 生命周期 ============
-
-    override fun onResume() {
-        super.onResume()
-        enableReaderMode()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        if (!isScanning.get()) {
-            disableReaderMode()
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
+    override fun onCleared() {
         toneGenerator?.release()
         toneGenerator = null
-        cardCheckHandler.removeCallbacks(cardCheckRunnable)
+        scanJob?.cancel()
+        cardMonitorJob?.cancel()
     }
 
     // ============ 卡片处理 ============
@@ -403,7 +373,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         }
 
         // 卡片在扫描中重新靠近（卡片丢失后重新检测到）
-        if (isScanning.get() && currentCardUid == uid && cardLostDetected.get()) {
+        if (!isScanning.get() && currentCardUid == uid && cardLostDetected.get()) {
             Log.d("NfcTool", "Card reconnect detected, resuming scan...")
             cardLostDetected.set(false)
             lastCardCheckTime = System.currentTimeMillis()
@@ -453,7 +423,22 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         startKeyCracking(mifareClassic)
     }
 
+    private fun startCardMonitor() {
+        cardMonitorJob?.cancel()
+        cardMonitorJob = viewModelScope.launch {
+            while (isScanning.get() && !cardLostDetected.get()) {
+                delay(500)
+                val elapsed = System.currentTimeMillis() - lastCardCheckTime
+                if (lastCardCheckTime > 0 && elapsed > CARD_TIMEOUT) {
+                    onCardLost()
+                    break
+                }
+            }
+        }
+    }
+
     private fun onCardLost() {
+        if (!cardLossHandled.compareAndSet(false, true)) return
         Log.d("NfcTool", "onCardLost called, cardLostDetected=${cardLostDetected.get()}")
 
         // 设置标志位
@@ -461,13 +446,14 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
         // 停止扫描循环
         isScanning.set(false)
-        cardCheckHandler.removeCallbacks(cardCheckRunnable)
+        cardMonitorJob?.cancel()
+        scanJob?.cancel(CancellationException("NFC 卡片已离开"))
 
         // 保存未完成的卡片记录
         currentCardUid?.let { uid ->
             currentCardType?.let { cardType ->
                 CardRecordManager.saveCardRecord(
-                    this,
+                    applicationContext,
                     uid,
                     cardType,
                     currentSectorCount,
@@ -476,7 +462,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             }
         }
 
-        runOnUiThread {
+        runOnMainThread {
             playErrorFeedback()
             appendLog("卡片已离开，扫描暂停")
             appendLog("请重新靠近卡片继续扫描")
@@ -489,10 +475,10 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             }
 
             isWaitingForCard.set(true) // 等待重新刷卡
-            binding.btnStartScan.text = "等待刷卡..."
-            binding.btnStartScan.isEnabled = true
-            binding.tvKeyCount.text = "卡片已离开 | 点击取消"
-            binding.tvScanProgress.text = "等待重新刷卡..."
+            scanButtonText = "等待刷卡..."
+            scanButtonEnabled = true
+            keyCountText = "卡片已离开 | 点击取消"
+            scanProgressText = "等待重新刷卡..."
         }
     }
 
@@ -511,8 +497,9 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
         // 重置卡片丢失检测
         cardLostDetected.set(false)
+        cardLossHandled.set(false)
         lastCardCheckTime = System.currentTimeMillis()
-        cardCheckHandler.postDelayed(cardCheckRunnable, 500)
+        startCardMonitor()
 
         val uid = currentCardUid ?: "unknown"
         val sectorCount = mifareClassic.sectorCount
@@ -536,10 +523,10 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
         }
 
         updateKeyDisplay()
-        binding.btnStartScan.text = "扫描中..."
-        binding.btnStartScan.isEnabled = false
+        scanButtonText = "停止扫描"
+        scanButtonEnabled = true
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 // 先连接卡片
                 Log.d("NfcTool", "Attempting to connect Mifare...")
@@ -575,6 +562,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
                 // 使用标签便于卡片断开时跳出所有循环
                 mainLoop@ for (chunkIndex in startChunkIndex until totalChunks) {
+                    currentCoroutineContext().ensureActive()
                     // 卡片断开后立即停止
                     if (cardLostDetected.get() || !isScanning.get()) {
                         Log.d("NfcTool", "Breaking mainLoop: cardLostDetected=${cardLostDetected.get()}, isScanning=${isScanning.get()}")
@@ -588,8 +576,8 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     val keyChunk = loadKeyChunk(chunkIndex)
                     Log.d("NfcTool", "Loaded ${keyChunk.size} keys for chunk ${chunkIndex + 1}")
 
-                    // 更新UI - 使用 runOnUiThread 避免阻塞
-                    runOnUiThread {
+                    // 使用主线程更新界面状态。
+                    runOnMainThread {
                         appendLog("加载密钥块 ${chunkIndex + 1}/$totalChunks... (${keyChunk.size} 个密钥)")
                     }
 
@@ -609,6 +597,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                         }
 
                         keyLoop@ for (key in keyChunk) {
+                            currentCoroutineContext().ensureActive()
                             // 卡片断开后立即停止
                             if (cardLostDetected.get() || !isScanning.get()) {
                                 break@mainLoop
@@ -624,19 +613,21 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                                 val foundCount = foundKeys.count { it.value.keyA != null || it.value.keyB != null }
                                 val progressPercent = ((chunkIndex + 1) * 100 / totalChunks)
 
-                                runOnUiThread {
-                                    binding.progressBar.progress = progressPercent
-                                    binding.tvScanProgress.text = "块 ${chunkIndex + 1}/$totalChunks | 扇区 $sector | 速度: ${speed}次/秒 | 已找到: $foundCount/$sectorCount"
+                                runOnMainThread {
+                                    scanProgress = progressPercent
+                                    scanProgressText = "块 ${chunkIndex + 1}/$totalChunks | 扇区 $sector | 速度: ${speed}次/秒 | 已找到: $foundCount/$sectorCount"
                                 }
                             }
 
                             if (sectorKey.keyA == null) {
                                 testedCount++
                                 lastCardCheckTime = System.currentTimeMillis()
-                                when (val result = testKey(mifareClassic, sector, key, true)) {
+                                val result = testKey(mifareClassic, sector, key, true)
+                                currentCoroutineContext().ensureActive()
+                                when (result) {
                                     KeyTestResult.Success -> {
                                         sectorKey.keyA = key
-                                        runOnUiThread {
+                                        runOnMainThread {
                                             appendLog("✓ 扇区$sector 密钥A: $key")
                                             updateKeyDisplay()
                                         }
@@ -659,10 +650,12 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                             if (sectorKey.keyB == null) {
                                 testedCount++
                                 lastCardCheckTime = System.currentTimeMillis()
-                                when (val result = testKey(mifareClassic, sector, key, false)) {
+                                val result = testKey(mifareClassic, sector, key, false)
+                                currentCoroutineContext().ensureActive()
+                                when (result) {
                                     KeyTestResult.Success -> {
                                         sectorKey.keyB = key
-                                        runOnUiThread {
+                                        runOnMainThread {
                                             appendLog("✓ 扇区$sector 密钥B: $key")
                                             updateKeyDisplay()
                                         }
@@ -684,6 +677,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
 
                     // 每完成一块保存一次进度
                     saveProgress(uid, foundKeys, chunkIndex + 1)
+                    currentCoroutineContext().ensureActive()
 
                     // 卡片断开后立即停止
                     if (cardLostDetected.get() || !isScanning.get()) {
@@ -695,15 +689,15 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     val elapsed = (System.currentTimeMillis() - startTime) / 1000
                     val speed = if (elapsed > 0) testedCount / elapsed else 0
                     val foundCount = foundKeys.count { it.value.keyA != null || it.value.keyB != null }
-                    runOnUiThread {
+                    runOnMainThread {
                         val progress = ((chunkIndex + 1) * 100 / totalChunks)
-                        binding.progressBar.progress = progress
-                        binding.tvScanProgress.text = "块 ${chunkIndex + 1}/$totalChunks | 速度: ${speed}次/秒 | 已找到: $foundCount/$sectorCount"
+                        scanProgress = progress
+                        scanProgressText = "块 ${chunkIndex + 1}/$totalChunks | 速度: ${speed}次/秒 | 已找到: $foundCount/$sectorCount"
                     }
 
                     val allFound = foundKeys.all { it.value.keyA != null && it.value.keyB != null }
                     if (allFound) {
-                        runOnUiThread {
+                        runOnMainThread {
                             appendLog("所有扇区密钥已找到，提前结束扫描")
                         }
                         // 扫描完成，清除保存的记录
@@ -712,6 +706,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     }
                 }
 
+                currentCoroutineContext().ensureActive()
                 Log.d("NfcTool", "Scan loop ended, cardLostDetected=${cardLostDetected.get()}")
 
                 // 处理扫描结束后的状态
@@ -722,7 +717,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     // 正常扫描完成，保存卡片记录
                     val cardType = getMifareType(mifareClassic.type)
                     CardRecordManager.saveCardRecord(
-                        this@MainActivity,
+                        applicationContext,
                         uid,
                         cardType,
                         sectorCount,
@@ -730,27 +725,32 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
                     )
 
                     val totalTime = (System.currentTimeMillis() - startTime) / 1000
-                    runOnUiThread {
+                    runOnMainThread {
                         appendLog("══════════════════════════════")
                         appendLog("扫描完成!")
                         appendLog("共找到 ${foundKeys.count { it.value.keyA != null || it.value.keyB != null }} 个扇区密钥")
                         appendLog("耗时: ${totalTime}秒")
                         appendLog("记录已保存")
-                        binding.btnStartScan.text = "开始扫描"
-                        binding.btnStartScan.isEnabled = true
-                        binding.progressBar.progress = 100
-                        binding.tvKeyCount.text = "密钥库: $totalKeyCount 个密钥"
-                        binding.tvScanProgress.text = "扫描完成 ✓"
+                        scanButtonText = "开始扫描"
+                        scanButtonEnabled = true
+                        scanProgress = 100
+                        keyCountText = "密钥库: $totalKeyCount 个密钥"
+                        scanProgressText = "扫描完成 ✓"
                     }
                 }
 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("NfcTool", "Exception in scan coroutine", e)
                 cardLostDetected.set(true)
                 onCardLost()
             } finally {
-                isScanning.set(false)
-                cardCheckHandler.removeCallbacks(cardCheckRunnable)
+                if (scanJob === currentCoroutineContext()[Job]) {
+                    isScanning.set(false)
+                    scanJob = null
+                    cardMonitorJob?.cancel()
+                }
                 try {
                     mifareClassic.close()
                 } catch (e: Exception) {
@@ -826,7 +826,9 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
     private fun stopScan() {
         isScanning.set(false)
         isWaitingForCard.set(false)
-        cardCheckHandler.removeCallbacks(cardCheckRunnable)
+        cardLostDetected.set(false)
+        cardMonitorJob?.cancel()
+        scanJob?.cancel(CancellationException("用户停止扫描"))
 
         // 保存进度
         currentCardUid?.let { uid ->
@@ -835,7 +837,7 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             // 保存未完成的卡片记录
             currentCardType?.let { cardType ->
                 CardRecordManager.saveCardRecord(
-                    this,
+                    applicationContext,
                     uid,
                     cardType,
                     currentSectorCount,
@@ -844,10 +846,10 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             }
         }
 
-        binding.btnStartScan.text = "开始扫描"
-        binding.btnStartScan.isEnabled = true
-        binding.tvKeyCount.text = "密钥库: $totalKeyCount 个密钥"
-        binding.tvScanProgress.text = "准备就绪"
+        scanButtonText = "开始扫描"
+        scanButtonEnabled = true
+        keyCountText = "密钥库: $totalKeyCount 个密钥"
+        scanProgressText = "准备就绪"
         appendLog("扫描已停止，进度已保存")
     }
 
@@ -858,15 +860,11 @@ class MainActivity : AppCompatActivity(), NfcAdapter.ReaderCallback {
             sb.append("A=${key.keyA ?: "未找到"} ")
             sb.append("B=${key.keyB ?: "未找到"}\n")
         }
-        binding.tvKeys.text = sb.toString()
-        // 自动滚动到底部
-        binding.scrollViewKeys.post { binding.scrollViewKeys.fullScroll(android.view.View.FOCUS_DOWN) }
+        keyDisplayText = sb.toString()
     }
 
     private fun appendLog(msg: String) {
-        binding.tvLog.append("$msg\n")
-        val scroll = binding.scrollView
-        scroll.post { scroll.fullScroll(android.view.View.FOCUS_DOWN) }
+        logText += "$msg\n"
     }
 
     private fun bytesToHex(bytes: ByteArray): String {

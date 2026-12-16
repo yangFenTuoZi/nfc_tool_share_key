@@ -1,4 +1,8 @@
-package com.nfctool
+package com.nfctool.data.model
+
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * 扇区密钥数据模型
@@ -38,8 +42,8 @@ data class CardRecord(
      * 格式化扫描时间显示
      */
     fun getFormattedTime(): String {
-        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault())
-        return sdf.format(java.util.Date(scanTime))
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        return sdf.format(Date(scanTime))
     }
 
     /**

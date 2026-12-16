@@ -1,14 +1,13 @@
-package com.nfctool
+package com.nfctool.data.storage
 
 import android.content.Context
 import android.util.Log
+import com.nfctool.data.model.CardRecord
+import com.nfctool.data.model.SectorKey
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileWriter
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * 卡片记录管理类
