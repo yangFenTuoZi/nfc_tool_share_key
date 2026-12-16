@@ -4,6 +4,46 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val keysSourceFile = layout.projectDirectory.file("src/main/keydata/keys.txt")
+val compiledKeysAssets = layout.buildDirectory.dir("generated/compiledKeys/assets")
+val compileKeysDatabase = tasks.register("compileKeysDatabase") {
+    inputs.file(keysSourceFile)
+    outputs.dir(compiledKeysAssets)
+
+    doLast {
+        val outputFile = compiledKeysAssets.get().file("keys.bin").asFile
+        outputFile.parentFile.mkdirs()
+        outputFile.outputStream().buffered().use { output ->
+            keysSourceFile.asFile.useLines(Charsets.UTF_8) { lines ->
+                lines.forEachIndexed { index, line ->
+                    val key = line.trim()
+                    if (key.isBlank()) return@forEachIndexed
+                    if (key.length != 12 || key.any { Character.digit(it, 16) < 0 }) {
+                        throw GradleException("keys.txt 第 ${index + 1} 行不是 12 位十六进制密钥")
+                    }
+                    for (offset in key.indices step 2) {
+                        val high = Character.digit(key[offset], 16)
+                        val low = Character.digit(key[offset + 1], 16)
+                        output.write((high shl 4) or low)
+                    }
+                }
+            }
+        }
+    }
+}
+
+android {
+    sourceSets.getByName("main").assets.directories.add(
+        compiledKeysAssets.get().asFile.absolutePath
+    )
+}
+
+tasks.configureEach {
+    if ((name.startsWith("merge") && name.endsWith("Assets")) || name.contains("lint", ignoreCase = true)) {
+        dependsOn(compileKeysDatabase)
+    }
+}
+
 android {
     namespace = "com.nfctool"
     compileSdk {

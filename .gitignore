@@ -10,11 +10,6 @@
 .classpath
 build/
 out/
-*.iml
-*.iws
-*.ipr
-*.log
-*.war
-*.ear
-.claude
-nfc-mini-app
+.kotlin
+release
+
