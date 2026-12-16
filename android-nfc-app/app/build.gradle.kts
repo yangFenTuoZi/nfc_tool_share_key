@@ -1,3 +1,5 @@
+import java.io.DataOutputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -5,27 +7,39 @@ plugins {
 }
 
 val keysSourceFile = layout.projectDirectory.file("src/main/keydata/keys.txt")
+val priorityKeysSourceFile = layout.projectDirectory.file("src/main/keydata/priority-keys.txt")
 val compiledKeysAssets = layout.buildDirectory.dir("generated/compiledKeys/assets")
 val compileKeysDatabase = tasks.register("compileKeysDatabase") {
-    inputs.file(keysSourceFile)
+    inputs.files(keysSourceFile, priorityKeysSourceFile)
     outputs.dir(compiledKeysAssets)
 
     doLast {
         val outputFile = compiledKeysAssets.get().file("keys.bin").asFile
         outputFile.parentFile.mkdirs()
-        outputFile.outputStream().buffered().use { output ->
+        DataOutputStream(outputFile.outputStream().buffered()).use { output ->
+            fun writeKey(key: String, source: String) {
+                if (key.length != 12 || key.any { Character.digit(it, 16) < 0 }) {
+                    throw GradleException("$source 不是 12 位十六进制密钥")
+                }
+                for (offset in key.indices step 2) {
+                    val high = Character.digit(key[offset], 16)
+                    val low = Character.digit(key[offset + 1], 16)
+                    output.write((high shl 4) or low)
+                }
+            }
+
+            val priorityKeys = priorityKeysSourceFile.asFile.readLines(Charsets.UTF_8)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            output.writeInt(priorityKeys.size)
+            priorityKeys.forEachIndexed { index, key ->
+                writeKey(key, "priority-keys.txt 第 ${index + 1} 行")
+            }
             keysSourceFile.asFile.useLines(Charsets.UTF_8) { lines ->
                 lines.forEachIndexed { index, line ->
                     val key = line.trim()
                     if (key.isBlank()) return@forEachIndexed
-                    if (key.length != 12 || key.any { Character.digit(it, 16) < 0 }) {
-                        throw GradleException("keys.txt 第 ${index + 1} 行不是 12 位十六进制密钥")
-                    }
-                    for (offset in key.indices step 2) {
-                        val high = Character.digit(key[offset], 16)
-                        val low = Character.digit(key[offset + 1], 16)
-                        output.write((high shl 4) or low)
-                    }
+                    writeKey(key, "keys.txt 第 ${index + 1} 行")
                 }
             }
         }

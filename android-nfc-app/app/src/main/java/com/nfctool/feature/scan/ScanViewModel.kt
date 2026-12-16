@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.milliseconds
@@ -81,21 +82,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     private var totalKeyCount = 0
     private var isKeysLoaded = false
     private var keyDatabase = ByteArray(0)
-
-
-    // 常用密钥优先测试
-    private val priorityKeys = listOf(
-        "FFFFFFFFFFFF",  // 出厂默认
-        "A0A1A2A3A4A5",  // 常见公共交通
-        "B0B1B2B3B4B5",
-        "D3F7D3F7D3F7",  // NDEF
-        "000000000000",
-        "112233445566",
-        "123456789ABC",
-        "ABCDEF123456",
-        "A754DE67A103"
-    )
-    private val priorityKeyBytes = priorityKeys.map(::hexToBytes)
+    private var priorityKeyCount = 0
+    // 构建期编译后从二进制密钥库载入。
+    private var priorityKeyBytes = emptyList<ByteArray>()
 
     // 存储找到的密钥
     private val foundKeys = mutableMapOf<Int, SectorKey>()
@@ -236,10 +225,21 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                 val database = withContext(Dispatchers.IO) {
                     applicationContext.assets.open("keys.bin").use { it.readBytes() }
                 }
-                check(database.size % 6 == 0) { "编译后的密钥库长度无效" }
+                check(database.size >= Int.SIZE_BYTES) { "编译后的密钥库头部缺失" }
+                val priorityCount = ByteBuffer.wrap(database, 0, Int.SIZE_BYTES).int
+                val keys = database.copyOfRange(Int.SIZE_BYTES, database.size)
+                check(priorityCount >= 0 && priorityCount.toLong() * 6 <= keys.size) {
+                    "编译后的优先密钥数量无效"
+                }
+                check(keys.size % 6 == 0) { "编译后的密钥库长度无效" }
 
-                keyDatabase = database
-                totalKeyCount = priorityKeys.size + database.size / 6
+                priorityKeyCount = priorityCount
+                priorityKeyBytes = List(priorityCount) { index ->
+                    val offset = index * 6
+                    keys.copyOfRange(offset, offset + 6)
+                }
+                keyDatabase = keys.copyOfRange(priorityCount * 6, keys.size)
+                totalKeyCount = keys.size / 6
                 isKeysLoaded = true
 
                 withContext(Dispatchers.Main) {
@@ -260,8 +260,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
 
     private fun loadKeyChunk(chunkIndex: Int): List<ByteArray> {
         val fileKeyCount = keyDatabase.size / 6
-        val fileStartIndex = (chunkIndex * CHUNK_SIZE - priorityKeys.size).coerceAtLeast(0)
-        val fileEndIndex = ((chunkIndex + 1) * CHUNK_SIZE - priorityKeys.size).coerceAtMost(fileKeyCount)
+        val fileStartIndex = (chunkIndex * CHUNK_SIZE - priorityKeyCount).coerceAtLeast(0)
+        val fileEndIndex = ((chunkIndex + 1) * CHUNK_SIZE - priorityKeyCount).coerceAtMost(fileKeyCount)
         val chunk = ArrayList<ByteArray>(CHUNK_SIZE)
         if (chunkIndex == 0) chunk.addAll(priorityKeyBytes)
 
@@ -808,14 +808,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
 
     private fun bytesToHex(bytes: ByteArray): String {
         return bytes.joinToString("") { "%02X".format(it) }
-    }
-
-    private fun hexToBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { index ->
-        val charIndex = index * 2
-        val high = Character.digit(hex[charIndex], 16)
-        val low = Character.digit(hex[charIndex + 1], 16)
-        require(high >= 0 && low >= 0) { "密钥包含无效十六进制字符" }
-        ((high shl 4) or low).toByte()
     }
 
     private fun getMifareType(type: Int): String {
