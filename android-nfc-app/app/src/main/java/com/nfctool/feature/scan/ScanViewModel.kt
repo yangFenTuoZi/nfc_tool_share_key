@@ -92,7 +92,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         "000000000000",
         "112233445566",
         "123456789ABC",
-        "ABCDEF123456"
+        "ABCDEF123456",
+        "A754DE67A103"
     )
     private val priorityKeyBytes = priorityKeys.map(::hexToBytes)
 
