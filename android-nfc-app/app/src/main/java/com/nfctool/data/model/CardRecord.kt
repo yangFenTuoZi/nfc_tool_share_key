@@ -28,7 +28,9 @@ data class CardRecord(
      * 获取已找到的密钥数量
      */
     fun getFoundKeyCount(): Int {
-        return sectorKeys.count { it.value.keyA != null || it.value.keyB != null }
+        return sectorKeys.values.sumOf { key ->
+            (if (key.keyA != null) 1 else 0) + (if (key.keyB != null) 1 else 0)
+        }
     }
 
     /**
