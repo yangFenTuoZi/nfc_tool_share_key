@@ -2,24 +2,24 @@ package com.nfctool.feature.scan
 
 import android.app.Application
 import android.content.Context
-import android.media.AudioManager
-import android.media.ToneGenerator
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.nfc.TagLostException
 import android.nfc.tech.MifareClassic
 import android.os.Looper
-import android.os.Vibrator
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.nfctool.data.model.SectorKey
 import com.nfctool.data.storage.CardRecordManager
 import com.nfctool.feature.effect.AppEffect
+import com.nfctool.util.VibratorFeedback
+import com.nfctool.util.vibratorFeedback
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,11 +33,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.Closeable
+import java.io.IOException
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.milliseconds
+
+private const val CHUNK_SIZE = 2000 // 每块密钥数量
+private const val CARD_TIMEOUT = 3000L // 卡片丢失超时
 
 class ScanViewModel(application: Application) : AndroidViewModel(application), NfcAdapter.ReaderCallback {
+
+    private data class KeyCandidate(val hex: String, val bytes: ByteArray)
 
     var keyCountText by mutableStateOf("密钥库: 统计中...")
         private set
@@ -70,8 +78,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     private var lastTag: Tag? = null
 
     // 震动和声音
-    private var vibrator: Vibrator? = null
-    private var toneGenerator: ToneGenerator? = null
+    private var vibrator: VibratorFeedback? = null
     private val _effects = Channel<AppEffect>(Channel.BUFFERED)
     val effects: Flow<AppEffect> = _effects.receiveAsFlow()
 
@@ -79,8 +86,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     private var totalKeyCount = 0
     private var isKeysLoaded = false
 
-    // 每块密钥数量
-    private val CHUNK_SIZE = 2000
 
     // 常用密钥优先测试
     private val priorityKeys = listOf(
@@ -93,6 +98,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         "123456789ABC",
         "ABCDEF123456"
     )
+    private val priorityKeySet = priorityKeys.toHashSet()
 
     // 存储找到的密钥
     private val foundKeys = mutableMapOf<Int, SectorKey>()
@@ -103,7 +109,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     // 卡片丢失检测
     @Volatile
     private var lastCardCheckTime = 0L
-    private val CARD_TIMEOUT = 3000L // 3秒无响应认为卡片丢失
 
     init {
         initSoundAndVibrate()
@@ -139,26 +144,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     }
 
     private fun initSoundAndVibrate() {
-        vibrator = applicationContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-    }
-
-    private fun playDetectionFeedback() {
-        vibrator?.let {
-            if (it.hasVibrator()) {
-                it.vibrate(200)
-            }
-        }
-        toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
-    }
-
-    private fun playErrorFeedback() {
-        vibrator?.let {
-            if (it.hasVibrator()) {
-                it.vibrate(longArrayOf(0, 200, 100, 200), -1)
-            }
-        }
-        toneGenerator?.startTone(ToneGenerator.TONE_CDMA_ABBR_ALERT, 300)
+        vibrator = vibratorFeedback(applicationContext)
     }
 
     fun onScanButtonClick() {
@@ -202,7 +188,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
             }
             put("keys", keysJson)
         }
-        getPrefs().edit().putString("card_$uid", json.toString()).apply()
+        getPrefs().edit { putString("card_$uid", json.toString()) }
         Log.d("NfcTool", "Saved progress for card $uid: chunk=$chunkIdx")
     }
 
@@ -235,7 +221,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     }
 
     private fun clearSavedProgress(uid: String) {
-        getPrefs().edit().remove("card_$uid").apply()
+        getPrefs().edit {remove("card_$uid")}
         Log.d("NfcTool", "Cleared progress for card $uid")
     }
 
@@ -288,55 +274,42 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         }
     }
 
-    private fun loadKeyChunk(chunkIndex: Int): List<String> {
-        val chunk = mutableListOf<String>()
+    private inner class KeyChunkReader(startChunkIndex: Int) : Closeable {
+        private val reader = BufferedReader(InputStreamReader(applicationContext.assets.open("keys.txt")))
+        private var fileKeyIndex = 0
 
-        // 第一块包含优先密钥
-        if (chunkIndex == 0) {
-            chunk.addAll(priorityKeys)
+        init {
+            val startFileIndex = (startChunkIndex * CHUNK_SIZE - priorityKeys.size).coerceAtLeast(0)
+            while (fileKeyIndex < startFileIndex) {
+                if (readValidKey() == null) break
+            }
         }
 
-        // 计算需要从文件读取的密钥范围
-        // 总密钥 = priorityKeys.size + 文件密钥数
-        // 第0块: priorityKeys + 文件前(CHUNK_SIZE - priorityKeys.size)个
-        // 其他块: 文件中对应范围的密钥
+        fun load(chunkIndex: Int): List<KeyCandidate> {
+            val chunk = ArrayList<String>(CHUNK_SIZE)
+            if (chunkIndex == 0) chunk.addAll(priorityKeys)
 
-        val prioritySize = priorityKeys.size
-        val keysPerChunk = CHUNK_SIZE
+            val fileEndIndex = (chunkIndex + 1) * CHUNK_SIZE - priorityKeys.size
+            while (fileKeyIndex < fileEndIndex) {
+                val key = readValidKey() ?: break
+                if (key !in priorityKeySet) chunk.add(key)
+            }
 
-        // 计算在总密钥中的起始和结束位置
-        val totalStartIndex = chunkIndex * keysPerChunk
-        val totalEndIndex = totalStartIndex + keysPerChunk
+            return chunk.map { KeyCandidate(it, hexToBytes(it)) }
+        }
 
-        // 计算需要从文件读取的范围（跳过优先密钥）
-        val fileStartIndex = if (totalStartIndex >= prioritySize) totalStartIndex - prioritySize else 0
-        val fileEndIndex = totalEndIndex - prioritySize
-
-        try {
-            val inputStream = applicationContext.assets.open("keys.txt")
-            val reader = BufferedReader(InputStreamReader(inputStream))
-            var line: String?
-            var fileKeyIndex = 0  // 文件中密钥的索引
-
-            while (reader.readLine().also { line = it } != null) {
-                val key = line?.trim()?.uppercase()
-                if (!key.isNullOrBlank() && key.length == 12) {
-                    // 检查是否在需要读取的范围内
-                    if (fileKeyIndex >= fileStartIndex && fileKeyIndex < fileEndIndex) {
-                        if (key !in priorityKeys) {
-                            chunk.add(key)
-                        }
-                    }
+        private fun readValidKey(): String? {
+            while (true) {
+                val line = reader.readLine() ?: return null
+                val key = line.trim().uppercase()
+                if (key.length == 12 && key.isNotBlank()) {
                     fileKeyIndex++
-                    if (fileKeyIndex >= fileEndIndex) break
+                    return key
                 }
             }
-            reader.close()
-        } catch (e: Exception) {
-            Log.e("NfcTool", "读取密钥块失败", e)
         }
 
-        return chunk
+        override fun close() = reader.close()
     }
 
     private fun getTotalChunks(): Int {
@@ -344,8 +317,8 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
     }
 
     override fun onCleared() {
-        toneGenerator?.release()
-        toneGenerator = null
+        vibrator?.release()
+        vibrator = null
         scanJob?.cancel()
         cardMonitorJob?.cancel()
     }
@@ -399,7 +372,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
             return
         }
 
-        playDetectionFeedback()
+        vibrator?.playDetectionFeedback()
         isWaitingForCard.set(false)
         currentCardUid = uid
         currentCardType = getMifareType(mifareClassic.type)
@@ -414,7 +387,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         // 检查是否有保存的进度
         val savedProgress = loadProgress(uid)
         if (savedProgress != null) {
-            val (savedKeys, savedChunk) = savedProgress
+            val (_, savedChunk) = savedProgress
             appendLog("发现上次扫描记录，将从第 ${savedChunk + 1} 块继续")
         }
 
@@ -427,7 +400,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         cardMonitorJob?.cancel()
         cardMonitorJob = viewModelScope.launch {
             while (isScanning.get() && !cardLostDetected.get()) {
-                delay(500)
+                delay(500.milliseconds)
                 val elapsed = System.currentTimeMillis() - lastCardCheckTime
                 if (lastCardCheckTime > 0 && elapsed > CARD_TIMEOUT) {
                     onCardLost()
@@ -463,7 +436,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         }
 
         runOnMainThread {
-            playErrorFeedback()
+            vibrator?.playErrorFeedback()
             appendLog("卡片已离开，扫描暂停")
             appendLog("请重新靠近卡片继续扫描")
 
@@ -527,7 +500,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         scanButtonEnabled = true
 
         scanJob = viewModelScope.launch(Dispatchers.IO) {
+            var keyChunkReader: KeyChunkReader? = null
             try {
+                keyChunkReader = KeyChunkReader(startChunkIndex)
                 // 先连接卡片
                 Log.d("NfcTool", "Attempting to connect Mifare...")
                 try {
@@ -559,6 +534,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                 val totalChunks = getTotalChunks()
                 var testedCount = 0
                 val startTime = System.currentTimeMillis()
+                var lastProgressUpdateTime = 0L
 
                 // 使用标签便于卡片断开时跳出所有循环
                 mainLoop@ for (chunkIndex in startChunkIndex until totalChunks) {
@@ -573,7 +549,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
 
                     // 先加载密钥块（IO操作），再更新UI
                     Log.d("NfcTool", "Loading key chunk ${chunkIndex + 1}/$totalChunks")
-                    val keyChunk = loadKeyChunk(chunkIndex)
+                    val keyChunk = keyChunkReader.load(chunkIndex)
                     Log.d("NfcTool", "Loaded ${keyChunk.size} keys for chunk ${chunkIndex + 1}")
 
                     // 使用主线程更新界面状态。
@@ -596,7 +572,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                             continue@sectorLoop
                         }
 
-                        keyLoop@ for (key in keyChunk) {
+                        keyLoop@ for ((hex, bytes) in keyChunk) {
                             currentCoroutineContext().ensureActive()
                             // 卡片断开后立即停止
                             if (cardLostDetected.get() || !isScanning.get()) {
@@ -606,8 +582,9 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                             // 更新卡片检测时间
                             lastCardCheckTime = System.currentTimeMillis()
 
-                            // 每50个密钥更新一次进度显示
-                            if (testedCount % 50 == 0) {
+                            val progressUpdateTime = System.currentTimeMillis()
+                            if (progressUpdateTime - lastProgressUpdateTime >= 500) {
+                                lastProgressUpdateTime = progressUpdateTime
                                 val elapsed = (System.currentTimeMillis() - startTime) / 1000
                                 val speed = if (elapsed > 0) testedCount / elapsed else 0
                                 val foundCount = foundKeys.count { it.value.keyA != null || it.value.keyB != null }
@@ -622,13 +599,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                             if (sectorKey.keyA == null) {
                                 testedCount++
                                 lastCardCheckTime = System.currentTimeMillis()
-                                val result = testKey(mifareClassic, sector, key, true)
+                                val result = testKey(mifareClassic, sector, bytes, true)
                                 currentCoroutineContext().ensureActive()
                                 when (result) {
                                     KeyTestResult.Success -> {
-                                        sectorKey.keyA = key
+                                        sectorKey.keyA = hex
                                         runOnMainThread {
-                                            appendLog("✓ 扇区$sector 密钥A: $key")
+                                            appendLog("✓ 扇区$sector 密钥A: $hex")
                                             updateKeyDisplay()
                                         }
                                         saveProgress(uid, foundKeys, chunkIndex)
@@ -650,13 +627,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                             if (sectorKey.keyB == null) {
                                 testedCount++
                                 lastCardCheckTime = System.currentTimeMillis()
-                                val result = testKey(mifareClassic, sector, key, false)
+                                val result = testKey(mifareClassic, sector, bytes, false)
                                 currentCoroutineContext().ensureActive()
                                 when (result) {
                                     KeyTestResult.Success -> {
-                                        sectorKey.keyB = key
+                                        sectorKey.keyB = hex
                                         runOnMainThread {
-                                            appendLog("✓ 扇区$sector 密钥B: $key")
+                                            appendLog("✓ 扇区$sector 密钥B: $hex")
                                             updateKeyDisplay()
                                         }
                                         saveProgress(uid, foundKeys, chunkIndex)
@@ -741,6 +718,18 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
 
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: IOException) {
+                Log.e("NfcTool", "读取密钥库失败", e)
+                cardLostDetected.set(false)
+                isScanning.set(false)
+                currentCardUid?.let { currentUid ->
+                    saveProgress(currentUid, foundKeys, testedChunkIndex.get())
+                }
+                runOnMainThread {
+                    scanButtonText = "开始扫描"
+                    scanButtonEnabled = true
+                    appendLog("读取密钥库失败，扫描已停止并保存进度: ${e.message}")
+                }
             } catch (e: Exception) {
                 Log.e("NfcTool", "Exception in scan coroutine", e)
                 cardLostDetected.set(true)
@@ -750,6 +739,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                     isScanning.set(false)
                     scanJob = null
                     cardMonitorJob?.cancel()
+                }
+                try {
+                    keyChunkReader?.close()
+                } catch (e: IOException) {
+                    Log.e("NfcTool", "关闭密钥库失败", e)
                 }
                 try {
                     mifareClassic.close()
@@ -767,7 +761,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         object CardLost : KeyTestResult()
     }
 
-    private fun testKey(mifare: MifareClassic, sector: Int, keyHex: String, isKeyA: Boolean): KeyTestResult {
+    private fun testKey(mifare: MifareClassic, sector: Int, key: ByteArray, isKeyA: Boolean): KeyTestResult {
         return try {
             // 先检查连接状态
             if (!mifare.isConnected) {
@@ -776,7 +770,6 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                 return KeyTestResult.CardLost
             }
 
-            val key = hexToBytes(keyHex)
             val authResult = if (isKeyA) {
                 mifare.authenticateSectorWithKeyA(sector, key)
             } else {
@@ -789,11 +782,11 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
                     val blockIndex = mifare.sectorToBlock(sector)
                     mifare.readBlock(blockIndex)
                     KeyTestResult.Success
-                } catch (e: TagLostException) {
+                } catch (_: TagLostException) {
                     Log.d("NfcTool", "TagLostException during read: card lost")
                     cardLostDetected.set(true)
                     KeyTestResult.CardLost
-                } catch (e: java.io.IOException) {
+                } catch (e: IOException) {
                     // 读取失败但认证成功，可能是卡片临时问题，仍然认为密钥正确
                     Log.d("NfcTool", "IOException during read after successful auth: ${e.message}")
                     KeyTestResult.Success
@@ -801,7 +794,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
             } else {
                 KeyTestResult.Failed
             }
-        } catch (e: TagLostException) {
+        } catch (_: TagLostException) {
             Log.d("NfcTool", "TagLostException: card lost")
             cardLostDetected.set(true)
             KeyTestResult.CardLost
@@ -810,7 +803,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
             Log.d("NfcTool", "IllegalStateException: ${e.message}")
             cardLostDetected.set(true)
             KeyTestResult.CardLost
-        } catch (e: java.io.IOException) {
+        } catch (e: IOException) {
             // IOException 通常表示卡片断开或通信失败
             Log.d("NfcTool", "IOException: ${e.message}")
             cardLostDetected.set(true)
@@ -871,8 +864,12 @@ class ScanViewModel(application: Application) : AndroidViewModel(application), N
         return bytes.joinToString("") { "%02X".format(it) }
     }
 
-    private fun hexToBytes(hex: String): ByteArray {
-        return hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+    private fun hexToBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { index ->
+        val charIndex = index * 2
+        val high = Character.digit(hex[charIndex], 16)
+        val low = Character.digit(hex[charIndex + 1], 16)
+        require(high >= 0 && low >= 0) { "密钥包含无效十六进制字符" }
+        ((high shl 4) or low).toByte()
     }
 
     private fun getMifareType(type: Int): String {
